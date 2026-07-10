@@ -1,4 +1,5 @@
 """Tests de la couche de persistance Storage (SQLite en fichier temporaire)."""
+import threading
 import time
 from datetime import date, datetime
 from decimal import Decimal
@@ -312,3 +313,36 @@ def test_persistence_across_instances(tmp_path):
     assert last.invoice_numbers == ["260604"]
     assert last.note == "hi"
     s2.close()
+
+
+# --- accès concurrent (singleton partagé entre threads du threadpool FastAPI) ---
+def test_concurrent_access_shared_connection(store):
+    """Reproduit le 500 SQLITE_MISUSE de /api/reminders.
+
+    Le Storage est un singleton partagé par les threads du threadpool FastAPI.
+    Plusieurs requêtes concurrentes réécrivaient le cache factures et lisaient
+    l'historique sur la MÊME connexion sqlite3 sans synchronisation, ce qui
+    corrompait l'état des statements et levait des erreurs "bad parameter or
+    other API misuse". Le verrou de Storage doit sérialiser ces accès.
+    """
+    invoices = [_invoice(i, str(i), customer_id=i % 5) for i in range(200)]
+    errors: list[str] = []
+
+    def worker() -> None:
+        for _ in range(40):
+            try:
+                store.cache_invoices(invoices)
+                store.get_cached_invoices()
+                store.list_reminders()
+                store.list_matches()
+            except Exception as exc:  # pragma: no cover - ne doit pas arriver
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(store.get_cached_invoices()) == 200
