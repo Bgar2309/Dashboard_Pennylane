@@ -8,6 +8,7 @@ sont stockés en texte pour préserver la précision.
 import json
 import os
 import sqlite3
+import threading
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -40,12 +41,23 @@ class Storage:
         if parent:
             os.makedirs(parent, exist_ok=True)
         # check_same_thread=False : la même instance peut être partagée entre
-        # threads (singleton FastAPI). Les écritures restent sérialisées par SQLite.
+        # threads (singleton FastAPI, endpoints sync exécutés dans le threadpool).
+        # ATTENTION : un objet sqlite3.Connection n'est PAS sûr en accès
+        # concurrent — deux threads qui l'utilisent en même temps corrompent
+        # l'état des statements et lèvent des erreurs SQLITE_MISUSE ("bad
+        # parameter or other API misuse"). On sérialise donc TOUS les accès à la
+        # connexion via ``self._lock`` (réentrant : certaines méthodes publiques
+        # en appellent d'autres, ex. seed_default_hidden -> hide_customer).
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
 
     def init_schema(self) -> None:
         """Crée les tables si absentes. Idempotent."""
+        with self._lock:
+            self._init_schema_locked()
+
+    def _init_schema_locked(self) -> None:
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS reminders_log (
@@ -115,14 +127,15 @@ class Storage:
                      note: str | None = None) -> ReminderLogEntry:
         """Enregistre une relance envoyée. SEUL point d'écriture de l'historique."""
         sent_at = datetime.now()
-        cur = self._conn.execute(
-            """INSERT INTO reminders_log
-               (customer_id, customer_name, level, sent_at, invoice_numbers, note)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (customer_id, customer_name, level.value, sent_at.isoformat(),
-             json.dumps(invoice_numbers), note),
-        )
-        self._conn.commit()
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO reminders_log
+                   (customer_id, customer_name, level, sent_at, invoice_numbers, note)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (customer_id, customer_name, level.value, sent_at.isoformat(),
+                 json.dumps(invoice_numbers), note),
+            )
+            self._conn.commit()
         return ReminderLogEntry(
             id=cur.lastrowid,
             customer_id=customer_id,
@@ -135,62 +148,67 @@ class Storage:
 
     def get_last_reminder(self, customer_id: int) -> ReminderLogEntry | None:
         """Dernière relance loggée pour un client, ou None."""
-        row = self._conn.execute(
-            "SELECT * FROM reminders_log WHERE customer_id = ? ORDER BY id DESC LIMIT 1",
-            (customer_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reminders_log WHERE customer_id = ? ORDER BY id DESC LIMIT 1",
+                (customer_id,),
+            ).fetchone()
         return self._row_to_reminder(row) if row is not None else None
 
     def list_reminders(self, customer_id: int | None = None,
                        limit: int = 100) -> list[ReminderLogEntry]:
         """Historique (plus récent d'abord). Filtré par client si fourni."""
-        if customer_id is None:
-            rows = self._conn.execute(
-                "SELECT * FROM reminders_log ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM reminders_log WHERE customer_id = ? "
-                "ORDER BY id DESC LIMIT ?",
-                (customer_id, limit),
-            ).fetchall()
+        with self._lock:
+            if customer_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM reminders_log ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM reminders_log WHERE customer_id = ? "
+                    "ORDER BY id DESC LIMIT ?",
+                    (customer_id, limit),
+                ).fetchall()
         return [self._row_to_reminder(r) for r in rows]
 
     # --- Matchs de paiement ---
     def save_matches(self, matches: list[PaymentMatch]) -> None:
         """Ajoute des matchs calculés (n'efface pas l'existant : voir clear_matches)."""
         created_at = datetime.now().isoformat()
-        self._conn.executemany(
-            """INSERT INTO payment_matches
-               (bank_ref, invoice_id, invoice_number, customer_name, amount,
-                confidence, matched_invoice_numbers, reason, created_at, paid_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [(m.bank_ref, m.invoice_id, m.invoice_number, m.customer_name,
-              str(m.amount), m.confidence.value,
-              json.dumps(m.matched_invoice_numbers), m.reason, created_at,
-              m.date.isoformat() if m.date is not None else None)
-             for m in matches],
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.executemany(
+                """INSERT INTO payment_matches
+                   (bank_ref, invoice_id, invoice_number, customer_name, amount,
+                    confidence, matched_invoice_numbers, reason, created_at, paid_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(m.bank_ref, m.invoice_id, m.invoice_number, m.customer_name,
+                  str(m.amount), m.confidence.value,
+                  json.dumps(m.matched_invoice_numbers), m.reason, created_at,
+                  m.date.isoformat() if m.date is not None else None)
+                 for m in matches],
+            )
+            self._conn.commit()
 
     def list_matches(self, since: date | None = None) -> list[PaymentMatch]:
         """Matchs enregistrés (plus récent d'abord), optionnellement depuis une date."""
-        if since is None:
-            rows = self._conn.execute(
-                "SELECT * FROM payment_matches ORDER BY id DESC"
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM payment_matches WHERE created_at >= ? ORDER BY id DESC",
-                (since.isoformat(),),
-            ).fetchall()
+        with self._lock:
+            if since is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM payment_matches ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM payment_matches WHERE created_at >= ? ORDER BY id DESC",
+                    (since.isoformat(),),
+                ).fetchall()
         return [self._row_to_match(r) for r in rows]
 
     def clear_matches(self) -> None:
         """Vide la table des matchs de paiement."""
-        self._conn.execute("DELETE FROM payment_matches")
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute("DELETE FROM payment_matches")
+            self._conn.commit()
 
     def clear_matches_before(self, boundary: date) -> int:
         """Supprime les matchs dont le paiement est antérieur ou égal à ``boundary``.
@@ -201,48 +219,52 @@ class Storage:
         rejouer dans le blocage des relances. Les matchs sans ``paid_at`` (date
         inconnue) sont conservés. Retourne le nombre de lignes supprimées.
         """
-        cur = self._conn.execute(
-            "DELETE FROM payment_matches WHERE paid_at IS NOT NULL AND paid_at <= ?",
-            (boundary.isoformat(),),
-        )
-        self._conn.commit()
-        return cur.rowcount
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM payment_matches WHERE paid_at IS NOT NULL AND paid_at <= ?",
+                (boundary.isoformat(),),
+            )
+            self._conn.commit()
+            return cur.rowcount
 
     # --- Cache factures ---
     def cache_invoices(self, invoices: list[Invoice]) -> None:
         """Remplace intégralement le cache factures et met à jour l'horodatage."""
-        self._conn.execute("DELETE FROM invoice_cache")
-        self._conn.executemany(
-            """INSERT INTO invoice_cache
-               (id, number, customer_id, customer_name, date, due_date, amount,
-                currency, paid, remaining_amount)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [(inv.id, inv.number, inv.customer_id, inv.customer_name,
-              inv.date.isoformat(),
-              inv.due_date.isoformat() if inv.due_date is not None else None,
-              str(inv.amount), inv.currency, 1 if inv.paid else 0,
-              str(inv.remaining_amount))
-             for inv in invoices],
-        )
-        self._conn.execute(
-            "INSERT INTO cache_meta (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (_CACHE_TS_KEY, datetime.now().isoformat()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute("DELETE FROM invoice_cache")
+            self._conn.executemany(
+                """INSERT INTO invoice_cache
+                   (id, number, customer_id, customer_name, date, due_date, amount,
+                    currency, paid, remaining_amount)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(inv.id, inv.number, inv.customer_id, inv.customer_name,
+                  inv.date.isoformat(),
+                  inv.due_date.isoformat() if inv.due_date is not None else None,
+                  str(inv.amount), inv.currency, 1 if inv.paid else 0,
+                  str(inv.remaining_amount))
+                 for inv in invoices],
+            )
+            self._conn.execute(
+                "INSERT INTO cache_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (_CACHE_TS_KEY, datetime.now().isoformat()),
+            )
+            self._conn.commit()
 
     def get_cached_invoices(self) -> list[Invoice]:
         """Factures en cache (liste vide si cache jamais rempli)."""
-        rows = self._conn.execute(
-            "SELECT * FROM invoice_cache ORDER BY id"
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM invoice_cache ORDER BY id"
+            ).fetchall()
         return [self._row_to_invoice(r) for r in rows]
 
     def cache_age_seconds(self) -> float | None:
         """Âge du cache factures en secondes, ou None si jamais rempli."""
-        row = self._conn.execute(
-            "SELECT value FROM cache_meta WHERE key = ?", (_CACHE_TS_KEY,)
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM cache_meta WHERE key = ?", (_CACHE_TS_KEY,)
+            ).fetchone()
         if row is None:
             return None
         cached_at = datetime.fromisoformat(row["value"])
@@ -251,35 +273,39 @@ class Storage:
     # --- Clients masqués (gros payeurs fiables, exclus des relances) ---
     def hide_customer(self, customer_id: int, customer_name: str) -> None:
         """Masque un client (idempotent : ré-appel rafraîchit nom et horodatage)."""
-        self._conn.execute(
-            "INSERT INTO hidden_customers (customer_id, customer_name, hidden_at) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(customer_id) DO UPDATE SET "
-            "customer_name = excluded.customer_name, hidden_at = excluded.hidden_at",
-            (customer_id, customer_name, datetime.now().isoformat()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO hidden_customers (customer_id, customer_name, hidden_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(customer_id) DO UPDATE SET "
+                "customer_name = excluded.customer_name, hidden_at = excluded.hidden_at",
+                (customer_id, customer_name, datetime.now().isoformat()),
+            )
+            self._conn.commit()
 
     def unhide_customer(self, customer_id: int) -> None:
         """Réaffiche un client (sans effet s'il n'était pas masqué)."""
-        self._conn.execute(
-            "DELETE FROM hidden_customers WHERE customer_id = ?", (customer_id,)
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM hidden_customers WHERE customer_id = ?", (customer_id,)
+            )
+            self._conn.commit()
 
     def list_hidden_customer_ids(self) -> set[int]:
         """Ensemble des ids de clients masqués (lookup rapide)."""
-        rows = self._conn.execute(
-            "SELECT customer_id FROM hidden_customers"
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT customer_id FROM hidden_customers"
+            ).fetchall()
         return {row["customer_id"] for row in rows}
 
     def list_hidden(self) -> list[dict]:
         """Clients masqués : [{customer_id, customer_name, hidden_at}] (plus récent d'abord)."""
-        rows = self._conn.execute(
-            "SELECT customer_id, customer_name, hidden_at FROM hidden_customers "
-            "ORDER BY hidden_at DESC, customer_id"
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT customer_id, customer_name, hidden_at FROM hidden_customers "
+                "ORDER BY hidden_at DESC, customer_id"
+            ).fetchall()
         return [
             {
                 "customer_id": row["customer_id"],
@@ -300,7 +326,8 @@ class Storage:
 
     def close(self) -> None:
         """Ferme la connexion SQLite."""
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     # --- Helpers de désérialisation (privés) ---
     @staticmethod
