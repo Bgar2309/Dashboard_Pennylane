@@ -16,6 +16,10 @@ pip install -r requirements.txt
 # EXCLUDED_CUSTOMER_NAMES : clients (fragments de nom, séparés par des virgules)
 #   à sortir du poste client — leurs comptes 411 ne sont pas récupérés (relances,
 #   encours, stats) et le fetching est plus rapide. Casse/accents/espaces ignorés.
+# PENNYLANE_MAX_RPS (défaut 5) : plafond de requêtes/seconde vers Pennylane.
+#   Les comptes 411 sont paginés en parallèle sous ce plafond ; un cache périmé
+#   est servi immédiatement pendant que le refresh tourne en arrière-plan
+#   (le bouton « Rafraîchir » de l'UI reste, lui, synchrone).
 uvicorn api.main:app --reload --port 8000
 ```
 

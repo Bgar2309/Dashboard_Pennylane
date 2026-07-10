@@ -84,14 +84,23 @@ def test_get_open_invoices_uses_fresh_cache(storage):
     assert [i.id for i in again] == [1, 2, 3, 4]
 
 
-def test_get_open_invoices_refetches_when_cache_stale(storage):
+def test_get_open_invoices_stale_serves_cache_and_refreshes_in_background(storage):
+    """Cache périmé : servi IMMÉDIATEMENT tel quel (stale-while-revalidate)
+    pendant qu'un thread d'arrière-plan rafraîchit via Pennylane."""
     pny = FakePennylane(INVOICES)
     svc = LedgerService(pny, storage)
 
     svc.get_open_invoices()
     # max_cache_age_s=0 force le cache à être considéré comme périmé.
-    svc.get_open_invoices(max_cache_age_s=0)
+    stale = svc.get_open_invoices(max_cache_age_s=0)
+    # La réponse vient du cache, sans attendre Pennylane.
+    assert [i.id for i in stale] == [1, 2, 3, 4]
+
+    # Le refresh d'arrière-plan a été déclenché et rappelle bien Pennylane.
+    assert svc._refresh_thread is not None
+    svc._refresh_thread.join(timeout=5)
     assert pny.calls == 2
+    assert [i.id for i in storage.get_cached_invoices()] == [1, 2, 3, 4]
 
 
 def test_get_open_invoices_bypasses_cache_when_disabled(storage):

@@ -40,8 +40,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterator
@@ -58,8 +60,14 @@ logger = logging.getLogger(__name__)
 _PAGE_LIMIT = 100
 # Nombre maximal de tentatives sur un GET (gestion du rate limit 429).
 _MAX_RETRIES = 5
-# Pause entre deux pages pour ménager le rate limit (secondes).
-_PAGE_PAUSE = 0.2
+# Nombre de comptes 411 paginés en parallèle. Le débit global reste borné par
+# le rate limiter (config.PENNYLANE_MAX_RPS) : le parallélisme sert seulement
+# à recouvrir la latence réseau de chaque requête, pas à marteler l'API.
+_MAX_PARALLEL_ACCOUNT_FETCHES = 6
+# Durée de validité (secondes) de la frontière comptable HSBC en cache : elle
+# ne bouge qu'au rythme des saisies de la comptable, inutile de refaire la
+# requête à chaque affichage du dashboard / de la vue relances.
+_BOUNDARY_CACHE_TTL_S = 900
 
 # Journal de banque HSBC = BQ1 (type "finances", label "Journal de trésorerie
 # - EHS"). C'est le SEUL journal de banque dans le périmètre v1 ; les journaux
@@ -104,6 +112,32 @@ def _normalize_name(text: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", stripped.lower())
 
 
+class _RateLimiter:
+    """Espace les départs de requêtes d'au moins ``min_interval`` secondes.
+
+    Thread-safe : partagé entre le fil principal et les workers qui paginent
+    les comptes 411 en parallèle. Chaque appelant réserve son créneau sous le
+    verrou puis dort HORS du verrou, pour que l'attente d'un thread ne bloque
+    pas la réservation des suivants. Remplace l'ancienne pause fixe par page :
+    le débit global reste plafonné même en parallèle, mais la latence réseau
+    compte désormais dans l'intervalle (plus aucune attente inutile).
+    """
+
+    def __init__(self, min_interval: float) -> None:
+        self._min_interval = max(0.0, min_interval)
+        self._lock = threading.Lock()
+        self._next_slot = 0.0  # horloge monotone du prochain départ autorisé
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            start_at = max(now, self._next_slot)
+            self._next_slot = start_at + self._min_interval
+            delay = start_at - now
+        if delay > 0:
+            time.sleep(delay)
+
+
 class PennylaneClient:
     """Client HTTP en lecture seule pour l'API REST Pennylane v2.
 
@@ -136,6 +170,13 @@ class PennylaneClient:
         # Cache des ids de journaux d'à-nouveaux (type "carryover"), résolus une
         # seule fois via ``/journals`` (None tant que non chargé).
         self._carryover_journal_ids: set[int] | None = None
+        # Frontière comptable HSBC en cache : (horloge monotone, valeur).
+        self._hsbc_boundary_cache: tuple[float, date | None] | None = None
+        # Limiteur de débit global (~PENNYLANE_MAX_RPS req/s), partagé entre
+        # threads : borne le rythme même quand les comptes sont paginés en
+        # parallèle.
+        self._limiter = _RateLimiter(1.0 / config.PENNYLANE_MAX_RPS
+                                     if config.PENNYLANE_MAX_RPS > 0 else 0.0)
 
     # ------------------------------------------------------------------ #
     # Cycle de vie
@@ -162,6 +203,7 @@ class PennylaneClient:
         comme pour tout autre statut.
         """
         for attempt in range(_MAX_RETRIES):
+            self._limiter.wait()  # plafonne le débit global (multi-threads)
             resp = self._client.get(path, params=params)
             if resp.status_code == 429 and attempt < _MAX_RETRIES - 1:
                 retry_after = resp.headers.get("Retry-After")
@@ -193,8 +235,8 @@ class PennylaneClient:
             cursor = payload.get("next_cursor")
             if not cursor:
                 break
-            # Pause entre deux pages pour ménager le rate limit.
-            time.sleep(_PAGE_PAUSE)
+            # Le rate limiter de ``_get`` espace déjà les requêtes : aucune
+            # pause supplémentaire entre deux pages.
             query = dict(query, cursor=cursor)
 
     @staticmethod
@@ -418,11 +460,16 @@ class PennylaneClient:
         le rapprochement débit/crédit est fait nous-mêmes (FIFO) en aval. Les
         gros comptes anciens ne sont pas lettrés au fil de l'eau : se fier au
         lettrage faussait l'encours (crédits ignorés).
+
+        Les comptes sont paginés en PARALLÈLE (``_MAX_PARALLEL_ACCOUNT_FETCHES``
+        threads) : le débit HTTP global reste plafonné par le rate limiter de
+        ``_get``, mais la latence de chaque requête est recouverte au lieu de
+        s'additionner compte par compte. ``httpx.Client`` est thread-safe.
         """
         accounts = self.list_customer_ledger_accounts()
         window_start = self._receivable_window_start()
-        lines: list[dict[str, Any]] = []
-        for account_id in accounts:
+
+        def fetch_account(account_id: int) -> list[dict[str, Any]]:
             params = {
                 "filter": json.dumps([
                     {"field": "ledger_account_id", "operator": "eq",
@@ -432,7 +479,17 @@ class PennylaneClient:
                 ]),
                 "sort": "date",  # plus ancienne d'abord (ordre FIFO).
             }
-            lines.extend(self._paginate("/ledger_entry_lines", params))
+            return list(self._paginate("/ledger_entry_lines", params))
+
+        lines: list[dict[str, Any]] = []
+        if not accounts:
+            return lines
+        workers = min(_MAX_PARALLEL_ACCOUNT_FETCHES, len(accounts))
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="pennylane-411") as pool:
+            # ``map`` préserve l'ordre des comptes : résultat déterministe.
+            for account_lines in pool.map(fetch_account, list(accounts)):
+                lines.extend(account_lines)
         return lines
 
     def list_open_invoices(self) -> list[Invoice]:
@@ -551,7 +608,14 @@ class PennylaneClient:
         dans l'encours (lignes 411 lettrées, donc absentes) : seuls les
         rapprochements HSBC manuels POSTÉRIEURS servent encore au blocage des
         relances.
+
+        Le résultat est mis en cache ``_BOUNDARY_CACHE_TTL_S`` secondes : la
+        frontière ne bouge qu'au rythme des saisies comptables, et cette requête
+        était refaite à CHAQUE affichage du dashboard et de la vue relances.
         """
+        cached = self._hsbc_boundary_cache
+        if cached is not None and time.monotonic() - cached[0] <= _BOUNDARY_CACHE_TTL_S:
+            return cached[1]
         params = {
             "filter": json.dumps(
                 [{"field": "journal_id", "operator": "eq",
@@ -561,9 +625,9 @@ class PennylaneClient:
         }
         payload = self._get("/ledger_entries", params)
         items = payload.get("items") or []
-        if not items:
-            return None
-        return self._date(items[0].get("date"))
+        boundary = self._date(items[0].get("date")) if items else None
+        self._hsbc_boundary_cache = (time.monotonic(), boundary)
+        return boundary
 
     def get_invoice(self, invoice_id: int) -> Invoice:
         raw = self._get(f"/customer_invoices/{invoice_id}")

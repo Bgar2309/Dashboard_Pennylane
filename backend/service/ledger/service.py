@@ -8,6 +8,8 @@ suggéré SANS historique ni banque : ``last_reminder=None`` et
 ``blocked_by_payment=False`` sont des placeholders que le module ``reminders``
 affinera (croisement avec l'historique et les matchs de paiement).
 """
+import logging
+import threading
 from datetime import date
 from decimal import Decimal
 
@@ -17,6 +19,8 @@ from core.models import (AgingBucket, Customer, CustomerDunningRow,
                          StatementEntry)
 from integration.pennylane import PennylaneClient
 from storage import Storage
+
+logger = logging.getLogger(__name__)
 
 # Ordre croissant de gravité des buckets : sert à déterminer le « pire » bucket
 # d'un client (la facture la plus en retard porte le niveau de relance).
@@ -35,28 +39,66 @@ class LedgerService:
     def __init__(self, pennylane: PennylaneClient, storage: Storage) -> None:
         self._pennylane = pennylane
         self._storage = storage
+        # Rafraîchissement du cache en arrière-plan (stale-while-revalidate) :
+        # un seul thread de refresh à la fois (single-flight).
+        self._refresh_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
 
     def get_open_invoices(self, use_cache: bool = True,
                           max_cache_age_s: int = 1800,
                           refresh: bool = False) -> list[Invoice]:
-        """Factures non soldées, servies depuis le cache si assez frais.
+        """Factures non soldées, servies depuis le cache si disponible.
 
-        Si ``use_cache`` et que le cache existe et a moins de ``max_cache_age_s``
-        secondes, on rend le cache. Sinon on interroge Pennylane (lecture seule),
-        on rafraîchit le cache et on rend le résultat frais.
+        Stale-while-revalidate : si ``use_cache`` et que le cache existe,
+        - frais (moins de ``max_cache_age_s`` secondes) → on le rend tel quel ;
+        - périmé mais non vide → on le rend QUAND MÊME immédiatement et on
+          déclenche un rafraîchissement Pennylane en arrière-plan (un seul à la
+          fois). L'appel Pennylane complet prend plusieurs minutes : le faire
+          dans la requête HTTP gelait la page à chaque expiration du cache.
 
-        ``refresh=True`` force un appel Pennylane frais quel que soit l'âge du
-        cache (équivaut à bypasser le cache) : on interroge Pennylane et on
-        réécrit le cache.
+        Sans cache exploitable (premier démarrage, cache vide) on interroge
+        Pennylane de façon synchrone, on remplit le cache et on rend le frais.
+
+        ``refresh=True`` force un appel Pennylane SYNCHRONE quel que soit l'âge
+        du cache (bouton « Rafraîchir » : l'utilisateur attend explicitement le
+        résultat frais) et réécrit le cache.
         """
         if use_cache and not refresh:
             age = self._storage.cache_age_seconds()
-            if age is not None and age <= max_cache_age_s:
-                return self._storage.get_cached_invoices()
+            if age is not None:
+                cached = self._storage.get_cached_invoices()
+                if age <= max_cache_age_s:
+                    return cached
+                if cached:  # périmé : on sert le connu, on rafraîchit derrière
+                    self._start_background_refresh()
+                    return cached
 
         invoices = self._pennylane.list_open_invoices()
         self._storage.cache_invoices(invoices)
         return invoices
+
+    def _start_background_refresh(self) -> None:
+        """Lance (au plus) un thread de rafraîchissement du cache factures."""
+        with self._refresh_lock:
+            if self._refresh_thread is not None and self._refresh_thread.is_alive():
+                return  # un refresh est déjà en cours
+            self._refresh_thread = threading.Thread(
+                target=self._refresh_cache, name="invoice-cache-refresh",
+                daemon=True)
+            self._refresh_thread.start()
+
+    def _refresh_cache(self) -> None:
+        """Corps du thread de refresh : interroge Pennylane et réécrit le cache.
+
+        Ne lève jamais : une erreur réseau laisse simplement le cache en l'état
+        (il sera retenté au prochain accès périmé).
+        """
+        try:
+            invoices = self._pennylane.list_open_invoices()
+            self._storage.cache_invoices(invoices)
+        except Exception:
+            logger.warning("Rafraîchissement du cache factures échoué",
+                           exc_info=True)
 
     def aging_for(self, invoice: Invoice, today: date) -> AgingBucket:
         """Bucket d'ancienneté d'une facture (basé sur sa date d'échéance)."""

@@ -5,6 +5,7 @@ RÈGLE CRITIQUE : generate_draft n'écrit RIEN. Seul confirm_sent loggue dans la
 (appelé quand Bruno clique 'J'ai envoyé cette relance').
 """
 import logging
+import time
 from datetime import date
 
 from core import level_for
@@ -16,6 +17,11 @@ from service.reminders.drafts import DraftGenerator
 from storage import Storage
 
 logger = logging.getLogger(__name__)
+
+# Durée de validité (secondes) du cache des transactions Revolut : la vue
+# relances re-paginait /transactions (90 jours) à CHAQUE affichage alors que
+# les factures, elles, sont déjà servies depuis un cache de 30 minutes.
+_REVOLUT_CACHE_TTL_S = 900
 
 
 class ReminderService:
@@ -36,6 +42,8 @@ class ReminderService:
         self._bank_match = bank_match
         self._storage = storage
         self._drafts = drafts
+        # Transactions Revolut en cache : (horloge monotone, transactions).
+        self._revolut_cache: tuple[float, list[BankTransaction]] | None = None
 
     def dunning_view(self, today: date,
                      hsbc_txs: list[BankTransaction] | None = None,
@@ -72,7 +80,7 @@ class ReminderService:
         # frontière (les antérieurs sont déjà absorbés par le lettrage) + Revolut.
         txs = [tx for tx in (hsbc_txs or [])
                if boundary is None or tx.value_date > boundary]
-        txs.extend(self._revolut_transactions())
+        txs.extend(self._revolut_transactions(fresh=refresh))
 
         matches = self._bank_match.match(txs, open_invoices)
         covered = self._bank_match.covered_invoice_ids(matches)
@@ -131,16 +139,27 @@ class ReminderService:
             logger.warning("Frontière HSBC indisponible", exc_info=True)
             return None
 
-    def _revolut_transactions(self) -> list[BankTransaction]:
+    def _revolut_transactions(self, fresh: bool = False) -> list[BankTransaction]:
         """Transactions des comptes liés à Pennylane (Revolut), via le ledger.
 
         Le ledger porte le client Pennylane ; s'il n'expose rien (ou échoue),
         on dégrade proprement vers une absence de transactions Revolut.
+
+        Le résultat est mis en cache ``_REVOLUT_CACHE_TTL_S`` secondes pour ne
+        pas re-paginer /transactions à chaque affichage de la vue relances.
+        ``fresh=True`` (bouton « Rafraîchir ») bypasse et réécrit le cache.
         """
         pennylane = getattr(self._ledger, "_pennylane", None)
         if pennylane is None:
             return []
-        return list(pennylane.list_bank_transactions())
+        now = time.monotonic()
+        if not fresh and self._revolut_cache is not None:
+            cached_at, cached_txs = self._revolut_cache
+            if now - cached_at <= _REVOLUT_CACHE_TTL_S:
+                return list(cached_txs)
+        txs = list(pennylane.list_bank_transactions())
+        self._revolut_cache = (now, txs)
+        return txs
 
     def _recently_reminded(self, row: CustomerDunningRow, today: date,
                            min_days: int) -> bool:
