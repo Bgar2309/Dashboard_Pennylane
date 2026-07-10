@@ -199,3 +199,30 @@ def test_recently_reminded_customer_is_masked(env):
 
     assert 10 not in ids   # masqué : relancé aujourd'hui
     assert 20 in ids       # jamais relancé : toujours visible
+
+
+def test_revolut_transactions_cached_between_views(storage):
+    """Les transactions Revolut ne sont PAS re-paginées à chaque affichage de
+    la vue relances (cache TTL) ; ``refresh=True`` bypasse et relit."""
+
+    class CountingPennylane(FakePennylane):
+        def __init__(self, invoices: list[Invoice]) -> None:
+            super().__init__(invoices)
+            self.tx_calls = 0
+
+        def list_bank_transactions(self, since: date | None = None):
+            self.tx_calls += 1
+            return super().list_bank_transactions(since)
+
+    invoices = [_inv(1, "260001", 10, "Acme SARL", "100.00")]
+    pennylane = CountingPennylane(invoices)
+    service = ReminderService(LedgerService(pennylane, storage),
+                              BankMatchService(storage), storage,
+                              DraftGenerator())
+
+    service.dunning_view(TODAY)
+    service.dunning_view(TODAY)
+    assert pennylane.tx_calls == 1  # 2e vue servie par le cache
+
+    service.dunning_view(TODAY, refresh=True)
+    assert pennylane.tx_calls == 2  # refresh force la relecture

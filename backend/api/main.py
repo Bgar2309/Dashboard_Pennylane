@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 import config
 from api.deps import get_storage
@@ -23,6 +24,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Relance EHS", version="1.0.0", lifespan=lifespan)
+
+# Les vues ledger/reminders embarquent toutes les factures ouvertes de chaque
+# client : le JSON se compresse très bien (~10x), ce qui compte sur Railway.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 app.add_middleware(
     CORSMiddleware,

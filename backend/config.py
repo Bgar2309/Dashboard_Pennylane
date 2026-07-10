@@ -6,6 +6,11 @@ PENNYLANE_BASE_URL = os.environ.get(
     "PENNYLANE_BASE_URL", "https://app.pennylane.com/api/external/v2")
 # Fenêtre temporelle (en jours) pour la récupération des transactions bancaires.
 REMINDER_LOOKBACK_DAYS = int(os.environ.get("REMINDER_LOOKBACK_DAYS", "90"))
+# Débit maximal vers l'API Pennylane (requêtes/seconde), toutes requêtes
+# confondues (pagination parallèle des comptes 411 comprise). Le client espace
+# les départs de requêtes de 1/PENNYLANE_MAX_RPS ; les 429 restent gérés par
+# retry/backoff. 0 ou négatif = pas de limitation.
+PENNYLANE_MAX_RPS = float(os.environ.get("PENNYLANE_MAX_RPS", "5"))
 # Encours client : la fenêtre de rapprochement débit/crédit démarre au 1er janvier
 # de (année courante − offset). Avec offset = 1, on part du 1er janvier de l'année
 # N-1 : cette fenêtre inclut déjà les reports « A-Nouveau » de l'exercice, donc le

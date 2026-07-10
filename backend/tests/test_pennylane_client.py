@@ -726,6 +726,16 @@ def test_hsbc_accounting_boundary_query_filters_journal_sort_limit(client, calls
         {"field": "journal_id", "operator": "eq", "value": 6716577}]
 
 
+def test_hsbc_accounting_boundary_cached_between_calls(client, calls):
+    """La frontière est mise en cache (TTL) : un 2e appel ne refait pas la
+    requête /ledger_entries (elle partait à chaque affichage du dashboard)."""
+    _ledger_entries_payload["current"] = LEDGER_ENTRIES_RESPONSE
+    assert client.hsbc_accounting_boundary() == date(2026, 4, 30)
+    assert client.hsbc_accounting_boundary() == date(2026, 4, 30)
+    entries_calls = [r for r in calls if r.url.path.endswith("/ledger_entries")]
+    assert len(entries_calls) == 1
+
+
 def test_hsbc_accounting_boundary_none_when_empty(client):
     """Aucune écriture dans le journal -> frontière None."""
     _ledger_entries_payload["current"] = {
@@ -797,5 +807,7 @@ def test_get_retries_on_429_then_succeeds(monkeypatch):
 
     assert payload == {"items": [], "has_more": False}
     assert attempts["n"] == 3  # deux 429 + un 200
-    # Retry-After respecté (1s), puis backoff 2 ** 1 = 2s.
-    assert sleeps == [1.0, 2.0]
+    # Retry-After respecté (1s), puis backoff 2 ** 1 = 2s. Le rate limiter
+    # global intercale ses propres micro-pauses (< 1s) : on ne regarde que
+    # les attentes de backoff.
+    assert [s for s in sleeps if s >= 1.0] == [1.0, 2.0]
